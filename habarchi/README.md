@@ -17,7 +17,7 @@ python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 cp .env.example .env
-nano .env        # API_ID, API_HASH, CHANNEL ni to'ldiring
+nano .env        # API_ID va API_HASH ni to'ldiring
 ```
 
 `API_ID` va `API_HASH` ni https://my.telegram.org saytidan olasiz: **API development tools** bo'limida ilova yaratiladi.
@@ -29,6 +29,9 @@ python bot.py
 ```
 
 Bot telefon raqamingizni, Telegram'ga kelgan kodni va 2 bosqichli parolingizni (agar bo'lsa) so'raydi.
+Keyin kanal va guruhlaringiz raqamlangan ro'yxat bo'lib chiqadi: commentlar yoziladigan kanal raqamini kiritasiz
+(kanalning comment guruhini tanlasangiz ham bo'ladi). Tanlov `state.json` ga saqlanadi.
+
 Shundan keyin `habarchi.session` fayli paydo bo'ladi va keyingi ishga tushirishlarda qayta so'ramaydi.
 
 > ⚠️ `habarchi.session` sizning akkauntingizga to'liq kirish beradi. Uni hech kimga bermang.
@@ -49,6 +52,8 @@ Telegram'dagi **Saved Messages** (Избранное) ichida yoziladi:
 
 | Buyruq | Nima qiladi |
 |---|---|
+| `.kanal` | Kanal va guruhlaringiz ro'yxati |
+| `.kanal N` | Ro'yxatdagi N-raqamli kanalni tanlash (botni o'chirmasdan) |
 | `.set` (biror xabarga reply qilib) | O'sha xabar comment bo'ladi: matn, rasm, video, stiker, formatlash bilan |
 | `.set matn` | Comment shu matn bo'ladi |
 | `.on` / `.off` | Yoqish / o'chirish |

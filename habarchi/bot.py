@@ -18,10 +18,12 @@ LOG = logging.getLogger("habarchi")
 
 HELP = (
     "Buyruqlar (Saved Messages ichida yoziladi):\n"
-    ".set  — biror xabarga reply qilib yozing: o'sha xabar comment bo'ladi (rasm/video ham)\n"
+    ".kanal — kanal va guruhlaringiz ro'yxati\n"
+    ".kanal N — ro'yxatdagi N-raqamli kanalni tanlash\n"
+    ".set — biror xabarga reply qilib yozing: o'sha xabar comment bo'ladi (rasm/video ham)\n"
     ".set matn — comment shu matn bo'ladi\n"
     ".on / .off — yoqish / o'chirish\n"
-    ".test — commentni shu yerga namuna sifatida yuboradi\n"
+    ".test — commentni shu yerga namuna qilib yuboradi\n"
     ".status — holat"
 )
 
@@ -37,7 +39,7 @@ def load_env(path: Path = BASE / ".env") -> None:
 
 
 class State:
-    """Comment manbai va yoqilgan/o'chirilganligi; state.json da saqlanadi."""
+    """Tanlangan kanal, comment manbai va yoqilgan/o'chirilganligi; state.json da saqlanadi."""
 
     def __init__(self, path: Path):
         self.path = path
@@ -45,9 +47,11 @@ class State:
         self.enabled: bool = data.get("enabled", True)
         self.text: str | None = data.get("text")
         self.saved_msg_id: int | None = data.get("saved_msg_id")
+        self.channel_id: int | None = data.get("channel_id")
 
     def save(self) -> None:
-        data = {"enabled": self.enabled, "text": self.text, "saved_msg_id": self.saved_msg_id}
+        data = {"enabled": self.enabled, "text": self.text, "saved_msg_id": self.saved_msg_id,
+                "channel_id": self.channel_id}
         self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
@@ -56,38 +60,80 @@ class Habarchi:
         self.client = client
         self.state = state
         self.fallback_delay = fallback_delay
+        self.me_id = 0
         self.channel: types.Channel | None = None
         self.group: types.Channel | None = None
         self.comment_msg: types.Message | None = None  # Saved Messages dagi belgilangan xabar
+        self.choices: list[types.Channel] = []  # oxirgi .kanal ro'yxati
         self.done: set[object] = set()  # comment yozilgan postlar (post id yoki ("album", grouped_id))
 
-    # ---------- tayyorgarlik ----------
+    # ---------- kanal tanlash ----------
 
-    async def setup(self, channel_ref: str) -> None:
-        ref: object = channel_ref
-        if channel_ref.lstrip("-").isdigit():
-            ref = int(channel_ref)
-            await self.client.get_dialogs()  # raqamli id ni topish uchun keshni to'ldiradi
-        self.channel = await self.client.get_entity(ref)
-        if getattr(self.channel, "left", False):
-            await self.client(functions.channels.JoinChannelRequest(self.channel))
-            LOG.info("Kanalga obuna bo'lindi")
+    async def list_chats(self) -> list[types.Channel]:
+        """Akkaunt a'zo bo'lgan kanallar va guruhlar (supergroup)."""
+        return [d.entity async for d in self.client.iter_dialogs()
+                if isinstance(d.entity, types.Channel) and not d.entity.left]
 
-        full = await self.client(functions.channels.GetFullChannelRequest(self.channel))
+    @staticmethod
+    def chats_text(chats: list[types.Channel]) -> str:
+        return "\n".join(f"{i}. {'📢' if c.broadcast else '👥'} {c.title}" for i, c in enumerate(chats, 1))
+
+    async def select(self, chat: types.Channel) -> str | None:
+        """Kanal yoki uning comment guruhini tanlaydi. Xato bo'lsa sababini qaytaradi."""
+        full = await self.client(functions.channels.GetFullChannelRequest(chat))
         linked = full.full_chat.linked_chat_id
         if not linked:
-            sys.exit("Bu kanalda commentlar yoqilmagan (kanalga guruh ulanmagan).")
-        self.group = next(c for c in full.chats if c.id == linked)
-        if getattr(self.group, "left", False):
-            try:
-                await self.client(functions.channels.JoinChannelRequest(self.group))
-                LOG.info("Comment guruhiga qo'shildi")
-            except errors.RPCError as exc:
-                LOG.warning("Comment guruhiga qo'shilib bo'lmadi (%s) — zaxira yo'l ishlatiladi", exc)
+            return f"«{chat.title}» da commentlar yoqilmagan (kanal bilan guruh ulanmagan)."
+        other = next(c for c in full.chats if c.id == linked)
+        channel, group = (chat, other) if chat.broadcast else (other, chat)
+        for entity, name in ((channel, "kanal"), (group, "comment guruhi")):
+            if getattr(entity, "left", False):
+                try:
+                    await self.client(functions.channels.JoinChannelRequest(entity))
+                    LOG.info("%s ga qo'shildi: %s", name, entity.title)
+                except errors.RPCError as exc:
+                    LOG.warning("%s ga qo'shilib bo'lmadi (%s)", name, exc)
+        self.channel, self.group = channel, group
+        self.state.channel_id = channel.id
+        self.state.save()
+        LOG.info("Tanlandi — kanal: %s | guruh: %s", channel.title, group.title)
+        return None
+
+    async def setup(self, channel_ref: str) -> None:
+        if channel_ref:
+            ref: object = int(channel_ref) if channel_ref.lstrip("-").isdigit() else channel_ref
+            if isinstance(ref, int):
+                await self.client.get_dialogs()  # raqamli id ni topish uchun keshni to'ldiradi
+            error = await self.select(await self.client.get_entity(ref))
+            if error:
+                sys.exit(error)
+        elif self.state.channel_id:
+            chat = next((c for c in await self.list_chats() if c.id == self.state.channel_id), None)
+            if chat is None or await self.select(chat):
+                LOG.warning("Oldin tanlangan kanal topilmadi — qaytadan tanlang")
+        if self.channel is None and sys.stdin.isatty():
+            await self.pick_in_console()
+        if self.channel is None:
+            LOG.warning("Kanal tanlanmagan. Saved Messages ga .kanal deb yozing")
 
         await self.load_comment()
-        LOG.info("Kanal: %s | guruh: %s | comment: %s | holat: %s",
-                 self.channel.title, self.group.title, self.describe(), "ON" if self.state.enabled else "OFF")
+        LOG.info("Comment: %s | holat: %s", self.describe(), "ON" if self.state.enabled else "OFF")
+
+    async def pick_in_console(self) -> None:
+        chats = await self.list_chats()
+        if not chats:
+            return
+        print("\nKanal va guruhlaringiz (📢 kanal, 👥 guruh):\n" + self.chats_text(chats))
+        while self.channel is None:
+            answer = input("\nQaysi kanalga comment yozilsin? Raqamini kiriting: ").strip()
+            if answer.isdigit() and 1 <= int(answer) <= len(chats):
+                error = await self.select(chats[int(answer) - 1])
+                if error:
+                    print("❌ " + error)
+            else:
+                print("1 dan", len(chats), "gacha raqam kiriting")
+
+    # ---------- comment manbai ----------
 
     async def load_comment(self) -> None:
         self.comment_msg = None
@@ -108,6 +154,18 @@ class Habarchi:
         return self.comment_msg if self.comment_msg is not None else self.state.text
 
     # ---------- asosiy ish ----------
+
+    async def on_message(self, event: events.NewMessage.Event) -> None:
+        msg = event.message
+        cid = getattr(msg.peer_id, "channel_id", None)
+        if cid is None:
+            if msg.out and event.chat_id == self.me_id and msg.raw_text.startswith("."):
+                await self.on_command(event)
+        elif self.group is not None and cid == self.group.id:
+            if not msg.out:
+                await self.on_group_message(event)
+        elif self.channel is not None and cid == self.channel.id:
+            await self.on_channel_post(event)
 
     def claim(self, post_id: int, grouped_id: int | None) -> bool:
         """Post uchun comment hali yozilmagan bo'lsa band qiladi. await siz — poyga bo'lmaydi."""
@@ -138,8 +196,9 @@ class Habarchi:
         msg = event.message
         if not self.state.enabled or not self.payload():
             return
+        channel = self.channel
         await asyncio.sleep(self.fallback_delay)
-        if not self.claim(msg.id, msg.grouped_id):
+        if channel is not self.channel or not self.claim(msg.id, msg.grouped_id):
             return
         LOG.info("Guruhdan forward kelmadi, zaxira yo'l bilan yozilmoqda (post #%s)", msg.id)
         await self.send(self.channel, comment_to=msg.id, posted_at=msg.date.timestamp(), post_id=msg.id)
@@ -158,7 +217,16 @@ class Habarchi:
     async def on_command(self, event: events.NewMessage.Event) -> None:
         cmd, _, arg = event.raw_text.partition(" ")
         cmd, arg = cmd.lower(), arg.strip()
-        if cmd == ".set":
+        if cmd == ".kanal":
+            if arg.isdigit() and self.choices and 1 <= int(arg) <= len(self.choices):
+                error = await self.select(self.choices[int(arg) - 1])
+                await event.reply("❌ " + error if error else
+                                  f"✅ Kanal: {self.channel.title}\nGuruh: {self.group.title}")
+            else:
+                self.choices = await self.list_chats()
+                await event.reply("📢 kanal, 👥 guruh:\n" + self.chats_text(self.choices)
+                                  + "\n\nTanlash uchun: .kanal N")
+        elif cmd == ".set":
             reply = await event.get_reply_message()
             if reply is not None:
                 self.state.saved_msg_id, self.state.text = reply.id, None
@@ -180,7 +248,8 @@ class Habarchi:
             else:
                 await event.reply("Comment belgilanmagan. " + HELP)
         elif cmd == ".status":
-            await event.reply(f"Kanal: {self.channel.title}\nHolat: {'ON' if self.state.enabled else 'OFF'}\n"
+            title = self.channel.title if self.channel else "tanlanmagan (.kanal)"
+            await event.reply(f"Kanal: {title}\nHolat: {'ON' if self.state.enabled else 'OFF'}\n"
                               f"Comment: {self.describe()}\n\n{HELP}")
 
 
@@ -189,9 +258,9 @@ async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("telethon").setLevel(logging.WARNING)
     try:
-        api_id, api_hash, channel_ref = int(os.environ["API_ID"]), os.environ["API_HASH"], os.environ["CHANNEL"]
+        api_id, api_hash = int(os.environ["API_ID"]), os.environ["API_HASH"]
     except (KeyError, ValueError):
-        sys.exit(".env faylida API_ID, API_HASH va CHANNEL to'ldirilishi kerak (.env.example ga qarang)")
+        sys.exit(".env faylida API_ID va API_HASH to'ldirilishi kerak (.env.example ga qarang)")
 
     state = State(STATE_FILE)
     if state.text is None and state.saved_msg_id is None and os.environ.get("COMMENT_TEXT"):
@@ -203,11 +272,10 @@ async def main() -> None:
     LOG.info("Akkaunt: %s (@%s)", me.first_name, me.username)
 
     bot = Habarchi(client, state, float(os.environ.get("FALLBACK_DELAY", "1.5")))
-    await bot.setup(channel_ref)
+    bot.me_id = me.id
+    await bot.setup(os.environ.get("CHANNEL", "").strip())
 
-    client.add_event_handler(bot.on_group_message, events.NewMessage(chats=bot.group, incoming=True))
-    client.add_event_handler(bot.on_channel_post, events.NewMessage(chats=bot.channel))
-    client.add_event_handler(bot.on_command, events.NewMessage(chats=me.id, outgoing=True, pattern=r"^\.\w+"))
+    client.add_event_handler(bot.on_message, events.NewMessage())
     LOG.info("Ishga tushdi. Yangi postlar kutilmoqda...")
     await client.run_until_disconnected()
 
