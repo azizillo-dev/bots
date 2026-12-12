@@ -31,7 +31,8 @@ def load_env(path: Path = Path(".env")) -> None:
 
 
 def keyboard(rows: list[list[tuple[str, str]]]) -> dict:
-    return {"inline_keyboard": [[{"text": label, "callback_data": data} for label, data in row] for row in rows]}
+    return {"inline_keyboard": [[{"text": label, ("url" if data.startswith("https://") else "callback_data"): data}
+                                 for label, data in row] for row in rows]}
 
 
 class TelegramError(Exception):
@@ -76,7 +77,12 @@ class Store:
                 id INTEGER PRIMARY KEY, number TEXT NOT NULL UNIQUE,
                 chat_id INTEGER NOT NULL UNIQUE, title TEXT NOT NULL,
                 remind_time TEXT NOT NULL, rooms TEXT NOT NULL,
-                next_position INTEGER NOT NULL DEFAULT 0
+                next_position INTEGER NOT NULL DEFAULT 0,
+                start_date TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE IF NOT EXISTS known_groups (
+                chat_id INTEGER PRIMARY KEY, title TEXT NOT NULL,
+                active INTEGER NOT NULL DEFAULT 1
             );
             CREATE TABLE IF NOT EXISTS group_members (
                 chat_id INTEGER NOT NULL, user_id INTEGER NOT NULL,
@@ -112,6 +118,8 @@ class Store:
                 FOREIGN KEY(floor_id) REFERENCES floors(id)
             );
         """)
+        if "start_date" not in {row["name"] for row in self.db.execute("PRAGMA table_info(floors)")}:
+            self.db.execute("ALTER TABLE floors ADD COLUMN start_date TEXT NOT NULL DEFAULT ''")
         self.db.commit()
 
     def one(self, sql: str, args=()):
@@ -153,6 +161,13 @@ class Store:
         rooms = [f"{number}{n:02d}" for n in range(1, 13)]
         return self.execute("INSERT INTO floors(number,chat_id,title,remind_time,rooms) VALUES(?,?,?,?,?)",
                             (number, chat_id, title, remind_time, json.dumps(rooms))).lastrowid
+
+    def group(self, chat: dict, active=True):
+        if chat.get("type") not in ("group", "supergroup"):
+            return
+        self.execute("""INSERT INTO known_groups(chat_id,title,active) VALUES(?,?,?)
+            ON CONFLICT(chat_id) DO UPDATE SET title=excluded.title,active=excluded.active""",
+            (chat["id"], chat.get("title", "Guruh"), int(active)))
 
     def current_duty(self, floor_id: int):
         return self.one("SELECT * FROM duties WHERE floor_id=? ORDER BY duty_date DESC LIMIT 1", (floor_id,))
@@ -200,6 +215,7 @@ class Bot:
         self.username = identity["username"]
         self.bot_id = identity["id"]
         self.broadcast_drafts: dict[int, tuple[str, str]] = {}
+        self.pending_inputs: dict[tuple[int, int], tuple[str, int | str]] = {}
 
     def send(self, chat_id: int, text: str, markup=None, html_mode=False):
         args = {"chat_id": chat_id, "text": text}
@@ -233,6 +249,105 @@ class Bot:
         floors = self.s.all("SELECT * FROM floors ORDER BY CAST(number AS INTEGER)")
         return floors if self.is_super(uid) else [f for f in floors if self.is_floor_admin(f, uid)]
 
+    def home_panel(self, uid: int, chat_id: int):
+        self.send(chat_id, "🗑 Navbatchi botiga xush kelibsiz. Kerakli bo'limni tanlang:",
+                  keyboard([[("📅 Mening navbatim", "my"), ("🚪 Xonaga yozilish", "joinfloors")],
+                            [("⚙️ Admin panel", "admin"), ("🆔 Mening ID", "whoami")],
+                            [("ℹ️ Yordam", "help")]]))
+
+    def group_setup_panel(self, group_id: int, destination: int):
+        group = self.s.one("SELECT title FROM known_groups WHERE chat_id=? AND active=1", (group_id,))
+        if not group:
+            self.send(destination, "Guruh topilmadi. Botni guruhga qo'shib, guruhda /start yuboring.")
+            return
+        buttons = [[(f"{n}-qavat", f"link:{group_id}:{n}") for n in range(i, min(i + 4, 21))] for i in range(1, 21, 4)]
+        buttons.append([("✍️ Boshqa qavat raqami", f"linkother:{group_id}")])
+        if destination != group_id:
+            buttons.append([("⬅️ Admin panel", "admin")])
+        self.send(destination, f"{group['title']} guruhini qaysi qavatga ulaymiz? Bot guruhda admin bo'lishi kerak.", keyboard(buttons))
+
+    def link_group(self, group_id: int, number: str, uid: int, destination: int, now: datetime | None = None):
+        if not re.fullmatch(r"[1-9]\d{0,2}", number):
+            self.send(destination, "Qavat raqami 1–999 oralig'ida bo'lsin.")
+            return
+        group = self.s.one("SELECT * FROM known_groups WHERE chat_id=? AND active=1", (group_id,))
+        if not group or not self.is_chat_admin(group_id, uid):
+            self.send(destination, f"Siz bu guruh administratori emassiz. Telegram ID: {uid}.")
+            return
+        try:
+            bot_membership = self.api.call("getChatMember", chat_id=group_id, user_id=self.bot_id)
+        except TelegramError:
+            bot_membership = {}
+        if bot_membership.get("status") not in ("creator", "administrator"):
+            self.send(destination, "Avval botga guruhda admin huquqini bering, keyin qayta tanlang.")
+            return
+        try:
+            previous = self.s.one("SELECT id FROM floors WHERE chat_id=?", (group_id,))
+            fid = self.s.setup(number, group_id, group["title"], self.default_time)
+        except ValueError as exc:
+            self.send(destination, str(exc))
+            return
+        if not previous:
+            now = now or datetime.now(self.zone)
+            first_date = now.date() + (timedelta(days=1) if now.strftime("%H:%M") >= self.default_time else timedelta())
+            self.s.execute("UPDATE floors SET start_date=? WHERE id=?", (first_date.isoformat(), fid))
+        self.send(destination, f"✅ {number}-qavat ulandi. Standart xonalar {number}01–{number}12."
+                  " Xonalar va vaqtni admin paneldan o'zgartiring.",
+                  keyboard([[("⚙️ Qavat paneli", f"floor:{fid}")]] if destination != group_id else
+                           [[("🤖 Botni ochish", f"https://t.me/{self.username}?start=admin")]]))
+        if destination != group_id:
+            try:
+                self.send(group_id, f"✅ Guruh {number}-qavatga ulandi. A'zolar botni ochib, xonasini tanlashi mumkin.",
+                          keyboard([[("🤖 Botni ochish", f"https://t.me/{self.username}")]]))
+            except TelegramError:
+                LOG.warning("Could not announce floor setup in group %s", group_id)
+
+    def my_panel(self, uid: int, chat_id: int):
+        rows = self.s.all("""SELECT f.*,a.room FROM assignments a JOIN floors f ON f.id=a.floor_id
+            WHERE a.user_id=? ORDER BY CAST(f.number AS INTEGER)""", (uid,))
+        if not rows:
+            self.send(chat_id, "Hozircha xonaga biriktirilmagansiz. Xonani tanlab so'rov yuboring.",
+                      keyboard([[("🚪 Xonaga yozilish", "joinfloors")], [("⬅️ Bosh menyu", "home")]]))
+            return
+        out = []
+        for floor in rows:
+            duty = self.s.current_duty(floor["id"])
+            active = duty and duty["room"] == floor["room"] and duty["status"] == "pending" and duty["duty_date"] == datetime.now(self.zone).date().isoformat()
+            out.append(f"{floor['number']}-qavat, {floor['room']}-xona: {'bugun sizlarning navbat' if active else 'hozir navbat sizda emas'}")
+        self.send(chat_id, "\n".join(out), keyboard([[("🚪 Xonani o'zgartirish", "joinfloors")], [("⬅️ Bosh menyu", "home")]]))
+
+    def join_floors_panel(self, uid: int, chat_id: int):
+        floors = [f for f in self.s.all("SELECT * FROM floors ORDER BY CAST(number AS INTEGER)") if self.member_of_group(f, uid)]
+        if not floors:
+            self.send(chat_id, "Hali bot ulangan qavat guruhiga a'zo emassiz yoki guruh sozlanmagan.",
+                      keyboard([[("⬅️ Bosh menyu", "home")]]))
+            return
+        rows = [[(f"{f['number']}-qavat · {f['title'][:25]}", f"joinrooms:{f['id']}")] for f in floors]
+        rows.append([("⬅️ Bosh menyu", "home")])
+        self.send(chat_id, "Qavatingizni tanlang:", keyboard(rows))
+
+    def join_rooms_panel(self, floor, chat_id: int):
+        rooms = json.loads(floor["rooms"])
+        rows = [[(room, f"joinrequest:{floor['id']}:{room}") for room in rooms[i:i+3]] for i in range(0, len(rooms), 3)]
+        rows.append([("⬅️ Qavatlar", "joinfloors")])
+        self.send(chat_id, f"{floor['number']}-qavat. Xonangizni tanlang, admin tasdiqlaydi:", keyboard(rows))
+
+    def request_join(self, floor, room: str, user: dict, chat_id: int):
+        uid = user["id"]
+        if room not in json.loads(floor["rooms"]) or not self.member_of_group(floor, uid):
+            self.send(chat_id, "Xona topilmadi yoki siz shu qavat guruhiga a'zo emassiz.")
+            return
+        self.s.member(floor["chat_id"], user)
+        assigned = self.s.one("SELECT room FROM assignments WHERE floor_id=? AND user_id=?", (floor["id"], uid))
+        if assigned and assigned["room"] == room:
+            self.send(chat_id, f"Siz allaqachon {room}-xonaga biriktirilgansiz.", keyboard([[("📅 Mening navbatim", "my")]]))
+            return
+        self.s.execute("""INSERT INTO join_requests(floor_id,user_id,room,requested_at) VALUES(?,?,?,?)
+            ON CONFLICT(floor_id,user_id) DO UPDATE SET room=excluded.room,requested_at=excluded.requested_at""",
+            (floor["id"], uid, room, datetime.now(self.zone).isoformat()))
+        self.send(chat_id, f"✅ {floor['number']}-qavat, {room}-xona uchun so'rov yuborildi. Admin tasdiqlagach eslatmalar keladi.",
+                  keyboard([[("⬅️ Bosh menyu", "home")]]))
+
     def status_text(self, floor) -> str:
         duty = self.s.current_duty(floor["id"])
         members = self.s.one("SELECT COUNT(*) AS n FROM group_members WHERE chat_id=? AND active=1", (floor["chat_id"],))["n"]
@@ -251,21 +366,113 @@ class Bot:
 
     def admin_panel(self, uid: int, chat_id: int):
         floors = self.accessible_floors(uid)
-        if not floors:
-            self.send(chat_id, "Siz boshqaradigan qavat yo'q. Guruhda /setup 8 buyrug'ini yuboring yoki katta admindan ruxsat oling.")
-            return
         rows = [[(f"{f['number']}-qavat · {f['title'][:25]}", f"floor:{f['id']}")] for f in floors]
+        groups = self.s.all("""SELECT g.* FROM known_groups g LEFT JOIN floors f ON f.chat_id=g.chat_id
+            WHERE g.active=1 AND f.id IS NULL ORDER BY g.title""")
+        groups = [g for g in groups if self.is_chat_admin(g["chat_id"], uid)]
+        rows += [[(f"➕ {g['title'][:30]} ni ulash", f"setupgroup:{g['chat_id']}")] for g in groups]
+        rows.append([("➕ Botni guruhga qo'shish", f"https://t.me/{self.username}?startgroup=setup")])
         if self.is_super(uid):
-            rows.append([("📊 Umumiy holat", "overview")])
-        self.send(chat_id, "Admin panel. Qavatni tanlang:", keyboard(rows))
+            rows.append([("📊 Umumiy holat", "overview"), ("📣 Broadcast", "broadcastmenu")])
+            rows.append([("👑 Katta adminlar", "adminusers:0")])
+        rows.append([("⬅️ Bosh menyu", "home")])
+        if floors or groups or self.is_super(uid):
+            intro = "Admin panel. Qavat yoki guruhni tanlang:"
+            if not floors and not groups:
+                intro += "\nHali qavat ulanmagan. Botni guruhga admin qilib qo'shing, keyin guruhda /start yuboring."
+        else:
+            intro = (f"Siz boshqaradigan qavat hozircha topilmadi. Telegram ID: {uid}. "
+                     "Agar siz guruh admini bo'lsangiz, o'sha guruhda /start yuboring. "
+                     "Agar katta admin bo'lsangiz, serverdagi ADMIN_IDS bilan shu ID ni solishtiring.")
+        self.send(chat_id, intro, keyboard(rows))
 
     def floor_panel(self, floor, chat_id: int):
         fid = floor["id"]
         pending = self.s.one("SELECT COUNT(*) AS n FROM join_requests WHERE floor_id=?", (fid,))["n"]
         rows = [[("🚪 Xonalar", f"rooms:{fid}"), ("👥 A'zolar", f"members:{fid}:0")],
                 [(f"📝 So'rovlar ({pending})", f"requests:{fid}"), ("📋 Tarix", f"history:{fid}")],
-                [("🔄 Yangilash", f"floor:{fid}")]]
+                [("⏰ Eslatma vaqti", f"time:{fid}"), ("🧩 Xonalarni sozlash", f"roomconfig:{fid}")],
+                [("👮 Qavat adminlari", f"flooradmins:{fid}:0"), ("🔄 Yangilash", f"floor:{fid}")],
+                [("⬅️ Admin panel", "admin")]]
         self.send(chat_id, self.status_text(floor), keyboard(rows))
+
+    def time_panel(self, floor, chat_id: int):
+        fid = floor["id"]
+        times = ["06:00", "07:00", "08:00", "09:00", "10:00", "18:00"]
+        rows = [[(value, f"settime:{fid}:{value}") for value in times[i:i+3]] for i in range(0, len(times), 3)]
+        rows.append([("✍️ Boshqa vaqt", f"timecustom:{fid}")])
+        rows.append([("⬅️ Qavat", f"floor:{fid}")])
+        self.send(chat_id, f"Hozirgi eslatma vaqti: {floor['remind_time']} ({self.zone.key}). Yangi vaqtni tanlang:", keyboard(rows))
+
+    def room_config_panel(self, floor, chat_id: int):
+        fid = floor["id"]
+        self.send(chat_id, "Xonalar tartibi: " + ", ".join(json.loads(floor["rooms"])) +
+                  "\nRo'yxatni almashtirish navbatni birinchi xonadan boshlaydi.",
+                  keyboard([[("✍️ Xonalarni kiritish", f"roomscustom:{fid}")],
+                            [("🔢 12 ta standart xona", f"roomsdefault:{fid}")],
+                            [("⬅️ Qavat", f"floor:{fid}")]]))
+
+    def save_rooms(self, floor, rooms: list[str], chat_id: int):
+        if not 1 <= len(rooms) <= 50 or len(set(rooms)) != len(rooms) or any(not re.fullmatch(r"\d{1,6}", x) for x in rooms):
+            self.send(chat_id, "1–50 ta takrorlanmagan xona kiriting. Masalan: 801 802 803")
+            return False
+        duty = self.s.current_duty(floor["id"])
+        today = datetime.now(self.zone).date().isoformat()
+        if duty and duty["status"] == "pending" and duty["duty_date"] == today:
+            self.send(chat_id, "Bugungi navbat tugagandan keyin xonalar ro'yxatini o'zgartiring.")
+            return False
+        if duty and duty["status"] == "pending" and duty["duty_date"] < today:
+            self.s.execute("UPDATE duties SET status='missed' WHERE id=?", (duty["id"],))
+        removed = set(json.loads(floor["rooms"])) - set(rooms)
+        if removed:
+            placeholders = ",".join("?" for _ in removed)
+            self.s.execute(f"DELETE FROM assignments WHERE floor_id=? AND room IN ({placeholders})", (floor["id"], *removed))
+            self.s.execute(f"DELETE FROM join_requests WHERE floor_id=? AND room IN ({placeholders})", (floor["id"], *removed))
+        self.s.execute("UPDATE floors SET rooms=?,next_position=0 WHERE id=?", (json.dumps(rooms), floor["id"]))
+        self.send(chat_id, f"✅ Xonalar saqlandi: {', '.join(rooms)}. Navbat yangi ro'yxatning birinchi xonasidan davom etadi.",
+                  keyboard([[("⬅️ Qavat paneli", f"floor:{floor['id']}")]]))
+        return True
+
+    def admin_users_panel(self, chat_id: int, page: int):
+        users = self.s.all("SELECT id,name FROM users ORDER BY name COLLATE NOCASE LIMIT 10 OFFSET ?", (page * 10,))
+        total = self.s.one("SELECT COUNT(*) AS n FROM users")["n"]
+        rows = []
+        for user in users:
+            privileged = self.is_super(user["id"])
+            suffix = " 👑" if privileged else ""
+            rows.append([(f"{user['name'][:25]}{suffix}", f"admintoggle:{user['id']}:{page}")])
+        nav = []
+        if page:
+            nav.append(("⬅️", f"adminusers:{page-1}"))
+        if (page + 1) * 10 < total:
+            nav.append(("➡️", f"adminusers:{page+1}"))
+        if nav:
+            rows.append(nav)
+        rows.append([("⬅️ Admin panel", "admin")])
+        self.send(chat_id, f"Katta adminlar. A'zoni bosib huquqini o'zgartiring ({total} foydalanuvchi):", keyboard(rows))
+
+    def floor_admins_panel(self, floor, chat_id: int, page: int):
+        users = self.s.all("""SELECT u.id,u.name FROM group_members gm JOIN users u ON u.id=gm.user_id
+            WHERE gm.chat_id=? AND gm.active=1 ORDER BY u.name COLLATE NOCASE LIMIT 10 OFFSET ?""", (floor["chat_id"], page * 10))
+        total = self.s.one("SELECT COUNT(*) AS n FROM group_members WHERE chat_id=? AND active=1", (floor["chat_id"],))["n"]
+        rows = []
+        for user in users:
+            assigned = self.s.one("SELECT 1 FROM floor_admins WHERE floor_id=? AND user_id=?", (floor["id"], user["id"]))
+            rows.append([(f"{user['name'][:25]}{' 👮' if assigned else ''}", f"flooradmintoggle:{floor['id']}:{user['id']}:{page}")])
+        nav = []
+        if page:
+            nav.append(("⬅️", f"flooradmins:{floor['id']}:{page-1}"))
+        if (page + 1) * 10 < total:
+            nav.append(("➡️", f"flooradmins:{floor['id']}:{page+1}"))
+        if nav:
+            rows.append(nav)
+        rows.append([("⬅️ Qavat", f"floor:{floor['id']}")])
+        self.send(chat_id, "Qavat adminlari. 👮 belgisi bor a'zo qo'shimcha admin. A'zoni bosib huquqini o'zgartiring.", keyboard(rows))
+
+    def broadcast_menu(self, chat_id: int):
+        self.send(chat_id, "Xabarni kimlarga yuboramiz?", keyboard([[("👥 Barcha guruhlar", "broadcasttarget:groups")],
+                                                                [("👤 Botni boshlaganlar", "broadcasttarget:users")],
+                                                                [("⬅️ Admin panel", "admin")]]))
 
     def requests_panel(self, floor, chat_id: int):
         requests = self.s.all("""SELECT r.user_id,r.room,u.name FROM join_requests r JOIN users u ON u.id=r.user_id
@@ -303,6 +510,8 @@ class Bot:
         buttons = []
         for i in range(0, len(rooms), 3):
             buttons.append([(room, f"setroom:{floor['id']}:{uid}:{room}:{page}" if uid else f"room:{floor['id']}:{room}") for room in rooms[i:i+3]])
+        if uid:
+            buttons.append([("🗑 Xonadan chiqarish", f"removeassign:{floor['id']}:{uid}:{page}")])
         buttons.append([("⬅️ A'zolar" if uid else "⬅️ Qavat", f"members:{floor['id']}:{page}" if uid else f"floor:{floor['id']}")])
         self.send(chat_id, "Xonani tanlang:" if uid else "Xonalar:", keyboard(buttons))
 
@@ -313,8 +522,61 @@ class Bot:
         except TelegramError:
             return False
 
+    def prepare_broadcast(self, uid: int, chat_id: int, target: str, body: str):
+        if target not in ("groups", "users") or not body or len(body) > 4000:
+            self.send(chat_id, "Xabar matni 1–4000 belgi bo'lishi kerak.")
+            return
+        self.broadcast_drafts[uid] = (target, body)
+        count = self.s.one("SELECT COUNT(*) AS n FROM floors" if target == "groups" else
+                           "SELECT COUNT(*) AS n FROM users WHERE private_started=1")["n"]
+        self.send(chat_id, f"{count} ta manzilga yuborilsinmi?\n\n{body}",
+                  keyboard([[("✅ Yuborish", "broadcast:yes"), ("Bekor qilish", "broadcast:no")]]))
+
+    def consume_input(self, chat: dict, user: dict, text: str) -> bool:
+        key = (chat["id"], user["id"])
+        state = self.pending_inputs.get(key)
+        if not state or not text or text.startswith("/"):
+            return False
+        action, ref = state
+        if action == "link":
+            if not re.fullmatch(r"[1-9]\d{0,2}", text):
+                self.send(chat["id"], "Qavat raqamini 1–999 oralig'ida kiriting.")
+                return True
+            self.pending_inputs.pop(key, None)
+            self.link_group(int(ref), text, user["id"], chat["id"])
+            return True
+        floor = self.s.one("SELECT * FROM floors WHERE id=?", (ref,)) if action in ("time", "rooms") else None
+        if floor and not self.is_floor_admin(floor, user["id"]):
+            self.pending_inputs.pop(key, None)
+            self.send(chat["id"], "Admin ruxsati kerak.")
+            return True
+        if action == "time" and floor:
+            if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", text):
+                self.send(chat["id"], "Vaqtni HH:MM ko'rinishida kiriting. Masalan: 08:00")
+                return True
+            self.s.execute("UPDATE floors SET remind_time=? WHERE id=?", (text, floor["id"]))
+            self.pending_inputs.pop(key, None)
+            self.send(chat["id"], f"✅ Eslatma vaqti {text} ga o'zgardi ({self.zone.key}).",
+                      keyboard([[("⬅️ Qavat paneli", f"floor:{floor['id']}")]]))
+            return True
+        if action == "rooms" and floor:
+            if self.save_rooms(floor, text.replace(",", " ").split(), chat["id"]):
+                self.pending_inputs.pop(key, None)
+            return True
+        if action == "broadcast":
+            if self.is_super(user["id"]) and chat["type"] == "private":
+                self.pending_inputs.pop(key, None)
+                self.prepare_broadcast(user["id"], chat["id"], str(ref), text)
+            else:
+                self.pending_inputs.pop(key, None)
+                self.send(chat["id"], "Katta admin ruxsati kerak.")
+            return True
+        self.pending_inputs.pop(key, None)
+        return False
+
     def handle_message(self, msg: dict):
         chat = msg["chat"]
+        self.s.group(chat)
         user = msg.get("from")
         if user:
             self.s.user(user, chat["type"] == "private")
@@ -325,6 +587,8 @@ class Bot:
         if msg.get("left_chat_member"):
             self.s.member(chat["id"], msg["left_chat_member"], False)
         text = msg.get("text", "").strip()
+        if user and self.consume_input(chat, user, text):
+            return
         if not text.startswith("/") or not user:
             return
         parts = text.split()
@@ -334,35 +598,36 @@ class Bot:
         private = chat["type"] == "private"
 
         if command == "/start":
-            self.send(chat_id, "Salom! Men qavatlar bo'yicha axlat navbatini eslataman.\n"
-                      "Shaxsiy navbatingiz: /my\nXonaga yozilish: /join 8 803\nAdmin panel: /admin\nBarcha buyruqlar: /help")
+            self.pending_inputs.pop((chat_id, uid), None)
+            if private:
+                self.home_panel(uid, chat_id)
+            else:
+                floor = self.s.one("SELECT * FROM floors WHERE chat_id=?", (chat_id,))
+                if floor:
+                    self.send(chat_id, self.status_text(floor),
+                              keyboard([[("🤖 Botni ochish", f"https://t.me/{self.username}?start=admin")]]))
+                elif self.is_chat_admin(chat_id, uid):
+                    self.group_setup_panel(chat_id, chat_id)
+                else:
+                    self.send(chat_id, "Guruhni qavatga ulash uchun guruh administratori /start yuborsin.")
         elif command == "/help":
             self.send(chat_id, "Guruh admini: /setup 8, /time 08:00, /rooms 801 802 803, /register\n"
                       "Talaba: /start (bot bilan shaxsiy chatda), /join 8 803, /my\n"
-                      "Admin: /admin, /status, /history; katta admin: /overview, /broadcast groups|users matn, /admin_add ID, /admin_remove ID, /floor_admin ID QAVAT, /floor_admin_remove ID QAVAT")
+                      "Admin: /admin, /status, /history; katta admin: /overview, /broadcast groups|users matn, /admin_add ID, /admin_remove ID, /floor_admin ID QAVAT, /floor_admin_remove ID QAVAT\n"
+                      "Asosiy boshqaruv uchun /start tugmalarini ishlating.",
+                      keyboard([[("⬅️ Bosh menyu", "home")]]) if private else None)
+        elif command in ("/id", "/whoami"):
+            self.send(chat_id, f"Sizning Telegram ID: {uid}\nKatta admin: {'ha' if self.is_super(uid) else 'yo‘q'}")
         elif command == "/register" and not private:
             self.send(chat_id, f"{user.get('first_name','Aʼzo')}, ro'yxatga olindingiz. Shaxsiy eslatma uchun botni oching: https://t.me/{self.username}")
         elif command == "/setup":
             if private or not self.is_chat_admin(chat_id, uid):
                 self.send(chat_id, "Bu buyruqni guruh administratori guruhda yuborishi kerak.")
                 return
-            try:
-                bot_membership = self.api.call("getChatMember", chat_id=chat_id, user_id=self.bot_id)
-            except TelegramError:
-                bot_membership = {}
-            if bot_membership.get("status") not in ("creator", "administrator"):
-                self.send(chat_id, "Avval botga guruhda admin huquqini bering; shunda a'zolik o'zgarishlarini ko'ra oladi.")
-                return
-            if len(args) != 1 or not re.fullmatch(r"[1-9]\d{0,2}", args[0]):
-                self.send(chat_id, "Misol: /setup 8")
-                return
-            try:
-                fid = self.s.setup(args[0], chat_id, chat.get("title", "Guruh"), self.default_time)
-            except ValueError as exc:
-                self.send(chat_id, str(exc))
-                return
-            self.send(chat_id, f"{args[0]}-qavat ulandi. Standart xonalar: {', '.join(json.loads(self.s.one('SELECT rooms FROM floors WHERE id=?',(fid,))['rooms']))}.\n"
-                      "Vaqt: /time 08:00. Xonalar boshqacha bo'lsa: /rooms 801 802 803. A'zolarga /register yuborishni ayting; admin /admin orqali ularni xonaga biriktiradi.")
+            if args:
+                self.link_group(chat_id, args[0], uid, chat_id)
+            else:
+                self.group_setup_panel(chat_id, chat_id)
         elif command in ("/time", "/rooms"):
             floor = self.s.one("SELECT * FROM floors WHERE chat_id=?", (chat_id,)) if not private else None
             if not floor or not self.is_floor_admin(floor, uid):
@@ -375,20 +640,7 @@ class Bot:
                 self.s.execute("UPDATE floors SET remind_time=? WHERE id=?", (args[0], floor["id"]))
                 self.send(chat_id, f"Eslatma vaqti {args[0]} ga o'zgardi ({self.zone.key}).")
             else:
-                if not 1 <= len(args) <= 50 or len(set(args)) != len(args) or any(not re.fullmatch(r"\d{1,6}", x) for x in args):
-                    self.send(chat_id, "1–50 ta takrorlanmagan xona kiriting. Misol: /rooms 801 802 803")
-                    return
-                duty = self.s.current_duty(floor["id"])
-                if duty and duty["status"] == "pending" and duty["duty_date"] == datetime.now(self.zone).date().isoformat():
-                    self.send(chat_id, "Bugungi navbat tugagandan keyin xonalar ro'yxatini o'zgartiring.")
-                    return
-                old_rooms = set(json.loads(floor["rooms"]))
-                removed = old_rooms - set(args)
-                if removed:
-                    placeholders = ",".join("?" for _ in removed)
-                    self.s.execute(f"DELETE FROM assignments WHERE floor_id=? AND room IN ({placeholders})", (floor["id"], *removed))
-                self.s.execute("UPDATE floors SET rooms=?,next_position=0 WHERE id=?", (json.dumps(args), floor["id"]))
-                self.send(chat_id, f"Xonalar saqlandi: {', '.join(args)}. Navbat yangi ro'yxatning birinchi xonasidan davom etadi.")
+                self.save_rooms(floor, args, chat_id)
         elif command == "/join":
             if not private or len(args) != 2:
                 self.send(chat_id, "Shaxsiy chatda yozing: /join 8 803")
@@ -397,29 +649,9 @@ class Bot:
             if not floor or args[1] not in json.loads(floor["rooms"]):
                 self.send(chat_id, "Qavat yoki xona topilmadi.")
                 return
-            if not self.member_of_group(floor, uid):
-                self.send(chat_id, "Avval shu qavat guruhiga a'zo bo'ling.")
-                return
-            self.s.member(floor["chat_id"], user)
-            assigned = self.s.one("SELECT room FROM assignments WHERE floor_id=? AND user_id=?", (floor["id"], uid))
-            if assigned and assigned["room"] == args[1]:
-                self.send(chat_id, f"Siz allaqachon {args[1]}-xonaga biriktirilgansiz. /my orqali navbatni ko'ring.")
-                return
-            self.s.execute("""INSERT INTO join_requests(floor_id,user_id,room,requested_at) VALUES(?,?,?,?)
-                ON CONFLICT(floor_id,user_id) DO UPDATE SET room=excluded.room,requested_at=excluded.requested_at""",
-                (floor["id"], uid, args[1], datetime.now(self.zone).isoformat()))
-            self.send(chat_id, f"{args[0]}-qavat, {args[1]}-xona uchun so'rov yuborildi. Admin tasdiqlagach eslatmalar keladi.")
+            self.request_join(floor, args[1], user, chat_id)
         elif command == "/my":
-            rows = self.s.all("""SELECT f.*,a.room FROM assignments a JOIN floors f ON f.id=a.floor_id WHERE a.user_id=? ORDER BY f.number""", (uid,))
-            if not rows:
-                self.send(chat_id, "Hozircha xonaga biriktirilmagansiz. /join 8 803 yoki admin orqali birikishingiz mumkin.")
-                return
-            out = []
-            for floor in rows:
-                duty = self.s.current_duty(floor["id"])
-                active = duty and duty["room"] == floor["room"] and duty["status"] == "pending" and duty["duty_date"] == datetime.now(self.zone).date().isoformat()
-                out.append(f"{floor['number']}-qavat, {floor['room']}-xona: {'bugun sizlarning navbat' if active else 'hozir navbat sizda emas'}")
-            self.send(chat_id, "\n".join(out))
+            self.my_panel(uid, chat_id)
         elif command == "/admin" and private:
             self.admin_panel(uid, chat_id)
         elif command in ("/status", "/history"):
@@ -462,16 +694,12 @@ class Bot:
             if not self.is_super(uid) or not private:
                 self.send(chat_id, "Faqat katta admin shaxsiy chatda yuboradi.")
                 return
-            if len(args) < 2 or args[0] not in ("groups", "users"):
-                self.send(chat_id, "Misol: /broadcast groups Bugun yig'ilish bor\nYoki: /broadcast users Salom")
-                return
-            body = text.split(None, 2)[2]
-            if len(body) > 4000:
-                self.send(chat_id, "Xabar 4000 belgidan oshmasin.")
-                return
-            self.broadcast_drafts[uid] = (args[0], body)
-            count = self.s.one("SELECT COUNT(*) AS n FROM floors" if args[0] == "groups" else "SELECT COUNT(*) AS n FROM users WHERE private_started=1")["n"]
-            self.send(chat_id, f"{count} ta manzilga yuborilsinmi?\n\n{body}", keyboard([[("✅ Yuborish", "broadcast:yes"), ("Bekor qilish", "broadcast:no")]]))
+            if not args:
+                self.broadcast_menu(chat_id)
+            elif len(args) >= 2 and args[0] in ("groups", "users"):
+                self.prepare_broadcast(uid, chat_id, args[0], text.split(None, 2)[2])
+            else:
+                self.broadcast_menu(chat_id)
 
     def history_text(self, floor):
         duties = self.s.all("""SELECT d.*,u.name FROM duties d LEFT JOIN users u ON u.id=d.completed_by
@@ -524,8 +752,130 @@ class Bot:
             self.send(chat_id, f"✅ {duty['room']}-xona navbatni bajardi. Keyingi xona ertangi eslatmada chiqadi.")
             return
 
+        if data.startswith("link:") or data.startswith("linkother:"):
+            parts = data.split(":")
+            try:
+                group_id = int(parts[1])
+            except (IndexError, ValueError):
+                self.answer(query["id"], "Noto'g'ri tugma.", True)
+                return
+            if chat.get("type") != "private" and chat_id != group_id:
+                self.answer(query["id"], "Bu tugma boshqa guruhniki.", True)
+                return
+            if not self.is_chat_admin(group_id, uid):
+                self.answer(query["id"], f"Guruh admini bo'lishingiz kerak. ID: {uid}", True)
+                return
+            self.answer(query["id"])
+            if parts[0] == "linkother":
+                self.pending_inputs[(chat_id, uid)] = ("link", group_id)
+                self.send(chat_id, "Qavat raqamini yuboring (1–999).", {"force_reply": True})
+            elif len(parts) == 3:
+                self.link_group(group_id, parts[2], uid, chat_id)
+            return
+
         if chat.get("type") != "private":
             self.answer(query["id"], "Admin panel bot bilan shaxsiy chatda ishlaydi.", True)
+            return
+        if data == "home":
+            self.answer(query["id"])
+            self.pending_inputs.pop((chat_id, uid), None)
+            self.home_panel(uid, chat_id)
+            return
+        if data == "help":
+            self.answer(query["id"])
+            self.send(chat_id, "Botni guruhga admin qilib qo'shing. Guruhda /start yuborsangiz, qavat raqamini tugma bilan tanlaysiz. "
+                      "Shaxsiy chatda xonangizni tanlab so'rov yuboring; admin tasdiqlaydi. Har kuni guruhdagi «To'kdim» tugmasi navbatni yakunlaydi.",
+                      keyboard([[("⬅️ Bosh menyu", "home")]]))
+            return
+        if data == "whoami":
+            self.answer(query["id"])
+            self.send(chat_id, f"Sizning Telegram ID: {uid}\nKatta admin: {'ha' if self.is_super(uid) else 'yo‘q'}",
+                      keyboard([[("⬅️ Bosh menyu", "home")]]))
+            return
+        if data == "my":
+            self.answer(query["id"])
+            self.my_panel(uid, chat_id)
+            return
+        if data == "joinfloors":
+            self.answer(query["id"])
+            self.join_floors_panel(uid, chat_id)
+            return
+        if data == "admin":
+            self.answer(query["id"])
+            self.pending_inputs.pop((chat_id, uid), None)
+            self.admin_panel(uid, chat_id)
+            return
+        if data == "cancel":
+            self.answer(query["id"], "Bekor qilindi.")
+            self.pending_inputs.pop((chat_id, uid), None)
+            self.broadcast_drafts.pop(uid, None)
+            self.home_panel(uid, chat_id)
+            return
+        if data.startswith("setupgroup:"):
+            try:
+                group_id = int(data.split(":", 1)[1])
+            except ValueError:
+                self.answer(query["id"], "Noto'g'ri tugma.", True)
+                return
+            if not self.is_chat_admin(group_id, uid):
+                self.answer(query["id"], "Bu guruhda admin huquqingiz yo'q.", True)
+                return
+            self.answer(query["id"])
+            self.group_setup_panel(group_id, chat_id)
+            return
+        if data.startswith("joinrooms:") or data.startswith("joinrequest:"):
+            parts = data.split(":")
+            try:
+                floor = self.s.one("SELECT * FROM floors WHERE id=?", (int(parts[1]),))
+            except (IndexError, ValueError):
+                floor = None
+            if not floor or not self.member_of_group(floor, uid):
+                self.answer(query["id"], "Qavat topilmadi yoki guruhga a'zo emassiz.", True)
+                return
+            self.answer(query["id"])
+            if parts[0] == "joinrooms":
+                self.join_rooms_panel(floor, chat_id)
+            elif len(parts) == 3:
+                self.request_join(floor, parts[2], query["from"], chat_id)
+            return
+        if data == "broadcastmenu" or data.startswith("broadcasttarget:"):
+            if not self.is_super(uid):
+                self.answer(query["id"], "Katta admin ruxsati kerak.", True)
+                return
+            self.answer(query["id"])
+            if data == "broadcastmenu":
+                self.broadcast_menu(chat_id)
+            else:
+                target = data.split(":", 1)[1]
+                if target not in ("groups", "users"):
+                    self.send(chat_id, "Noto'g'ri manzil turi.")
+                    return
+                self.pending_inputs[(chat_id, uid)] = ("broadcast", target)
+                self.send(chat_id, "Yuboriladigan xabar matnini kiriting.",
+                          keyboard([[("Bekor qilish", "cancel")]]))
+            return
+        if data.startswith("adminusers:") or data.startswith("admintoggle:"):
+            if not self.is_super(uid):
+                self.answer(query["id"], "Katta admin ruxsati kerak.", True)
+                return
+            parts = data.split(":")
+            try:
+                page = int(parts[-1])
+                target = int(parts[1]) if parts[0] == "admintoggle" else None
+            except (IndexError, ValueError):
+                self.answer(query["id"], "Noto'g'ri tugma.", True)
+                return
+            self.answer(query["id"])
+            if target is not None:
+                if target in self.superadmins:
+                    self.send(chat_id, "Asosiy adminni .env ichidan o'zgartirish kerak.")
+                elif self.s.one("SELECT 1 FROM admins WHERE user_id=?", (target,)):
+                    self.s.execute("DELETE FROM admins WHERE user_id=?", (target,))
+                    self.send(chat_id, f"{target} katta adminlikdan olindi.")
+                else:
+                    self.s.execute("INSERT OR IGNORE INTO admins(user_id) VALUES(?)", (target,))
+                    self.send(chat_id, f"{target} katta admin qilindi.")
+            self.admin_users_panel(chat_id, page)
             return
         if data.startswith("broadcast:"):
             if not self.is_super(uid) or uid not in self.broadcast_drafts:
@@ -622,6 +972,48 @@ class Bot:
                 self.send(chat_id, f"{room}-xona: " + (", ".join(u["name"] for u in users) or "hali a'zo yo'q"))
             elif action == "history":
                 self.send(chat_id, self.history_text(floor))
+            elif action == "time":
+                self.time_panel(floor, chat_id)
+            elif action == "settime":
+                value = ":".join(parts[2:])
+                if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value):
+                    raise ValueError("Invalid time")
+                self.s.execute("UPDATE floors SET remind_time=? WHERE id=?", (value, floor["id"]))
+                self.send(chat_id, f"✅ Eslatma vaqti {value} ga o'zgardi ({self.zone.key}).",
+                          keyboard([[("⬅️ Qavat paneli", f"floor:{floor['id']}")]]))
+            elif action == "timecustom":
+                self.pending_inputs[(chat_id, uid)] = ("time", floor["id"])
+                self.send(chat_id, "Yangi vaqtni HH:MM ko'rinishida yuboring. Masalan: 07:30",
+                          keyboard([[("Bekor qilish", "cancel")]]))
+            elif action == "roomconfig":
+                self.room_config_panel(floor, chat_id)
+            elif action == "roomscustom":
+                self.pending_inputs[(chat_id, uid)] = ("rooms", floor["id"])
+                self.send(chat_id, "Xona raqamlarini ketma-ket, bo'sh joy bilan yuboring. Masalan: 801 802 803",
+                          keyboard([[("Bekor qilish", "cancel")]]))
+            elif action == "roomsdefault":
+                self.send(chat_id, "Xonalar 01–12 ga qaytarilsinmi? Navbat birinchi xonadan boshlanadi.",
+                          keyboard([[("✅ Tasdiqlash", f"roomsdefaultconfirm:{floor['id']}"),
+                                     ("Bekor qilish", f"roomconfig:{floor['id']}")]]))
+            elif action == "roomsdefaultconfirm":
+                self.save_rooms(floor, [f"{floor['number']}{n:02d}" for n in range(1, 13)], chat_id)
+            elif action == "flooradmins":
+                self.floor_admins_panel(floor, chat_id, int(parts[2]))
+            elif action == "flooradmintoggle":
+                target, page = int(parts[2]), int(parts[3])
+                if not self.s.one("SELECT 1 FROM group_members WHERE chat_id=? AND user_id=? AND active=1", (floor["chat_id"], target)):
+                    self.send(chat_id, "A'zo guruhda topilmadi.")
+                    return
+                if self.s.one("SELECT 1 FROM floor_admins WHERE floor_id=? AND user_id=?", (floor["id"], target)):
+                    self.s.execute("DELETE FROM floor_admins WHERE floor_id=? AND user_id=?", (floor["id"], target))
+                else:
+                    self.s.execute("INSERT OR IGNORE INTO floor_admins(floor_id,user_id) VALUES(?,?)", (floor["id"], target))
+                self.floor_admins_panel(floor, chat_id, page)
+            elif action == "removeassign":
+                target, page = int(parts[2]), int(parts[3])
+                self.s.execute("DELETE FROM assignments WHERE floor_id=? AND user_id=?", (floor["id"], target))
+                self.send(chat_id, f"{target} xonadan chiqarildi.")
+                self.members_panel(floor, chat_id, page)
         except (IndexError, ValueError):
             self.send(chat_id, "Tugma ma'lumoti eskirgan.")
 
@@ -632,20 +1024,28 @@ class Bot:
             self.handle_callback(update["callback_query"])
         elif "chat_member" in update:
             event = update["chat_member"]
+            self.s.group(event["chat"])
             member = event["new_chat_member"]
             active = member["status"] not in ("left", "kicked")
             self.s.member(event["chat"]["id"], member["user"], active)
         elif "my_chat_member" in update:
             event = update["my_chat_member"]
-            if event["new_chat_member"]["status"] in ("left", "kicked"):
+            active = event["new_chat_member"]["status"] not in ("left", "kicked")
+            self.s.group(event["chat"], active)
+            if not active:
                 LOG.warning("Bot removed from chat %s", event["chat"]["id"])
+            elif event["chat"].get("type") in ("group", "supergroup") and not self.s.one("SELECT 1 FROM floors WHERE chat_id=?", (event["chat"]["id"],)):
+                try:
+                    self.group_setup_panel(event["chat"]["id"], event["chat"]["id"])
+                except TelegramError:
+                    LOG.warning("Could not show setup panel in group %s", event["chat"]["id"])
 
     def tick(self, now: datetime | None = None):
         now = now or datetime.now(self.zone)
         today = now.date().isoformat()
         current_hm = now.strftime("%H:%M")
         for floor in self.s.all("SELECT * FROM floors"):
-            if current_hm < floor["remind_time"]:
+            if current_hm < floor["remind_time"] or floor["start_date"] and today < floor["start_date"]:
                 continue
             duty = self.s.prepare_duty(floor["id"], today)
             if duty["status"] != "pending" or duty["reminded"]:
@@ -674,7 +1074,7 @@ class Bot:
 def main():
     load_env()
     token = os.getenv("BOT_TOKEN", "")
-    admin_ids = os.getenv("ADMIN_IDS", "")
+    admin_ids = os.getenv("ADMIN_IDS") or os.getenv("ADMIN_ID", "")
     if not token or not admin_ids:
         sys.exit("BOT_TOKEN va ADMIN_IDS ni .env faylida kiriting.")
     try:

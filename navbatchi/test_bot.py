@@ -12,6 +12,7 @@ class FakeTelegram:
     def __init__(self):
         self.sent = []
         self.next_id = 1
+        self.memberships = {}
 
     def call(self, method, **params):
         if method == "getMe":
@@ -22,7 +23,7 @@ class FakeTelegram:
             self.next_id += 1
             return result
         if method == "getChatMember":
-            return {"status": "member"}
+            return {"status": self.memberships.get(params["user_id"], "administrator" if params["user_id"] == 777 else "member")}
         if method in ("answerCallbackQuery", "editMessageReplyMarkup"):
             return True
         raise AssertionError(method)
@@ -81,6 +82,50 @@ class RotaTests(unittest.TestCase):
                                   "data": f"requestyes:{self.floor_id}:3",
                                   "message": {"chat": {"id": 999, "type": "private"}, "message_id": 10}})
         self.assertEqual("803", self.store.one("SELECT room FROM assignments WHERE floor_id=? AND user_id=3", (self.floor_id,))["room"])
+
+    def test_group_admin_can_link_floor_with_button(self):
+        self.store.group({"id": -900, "type": "supergroup", "title": "9-qavat guruhi"})
+        self.api.memberships[4] = "administrator"
+        self.bot.handle_message({"chat": {"id": 4, "type": "private"},
+                                 "from": {"id": 4, "first_name": "Guruh admini"}, "text": "/admin"})
+        self.assertIn("setupgroup:-900", str(self.api.sent[-1]["reply_markup"]))
+        self.assertNotIn("ruxsat oling", self.api.sent[-1]["text"])
+        self.bot.handle_callback({"id": "link", "from": {"id": 4, "first_name": "Guruh admini"},
+                                  "data": "link:-900:9",
+                                  "message": {"chat": {"id": 4, "type": "private"}, "message_id": 2}})
+        self.assertEqual(-900, self.store.one("SELECT chat_id FROM floors WHERE number='9'")["chat_id"])
+
+    def test_new_floor_after_reminder_time_starts_tomorrow(self):
+        self.store.group({"id": -901, "type": "supergroup", "title": "10-qavat"})
+        self.bot.link_group(-901, "10", 999, 999, datetime(2026, 10, 28, 18, 0, tzinfo=ZONE))
+        floor = self.store.one("SELECT * FROM floors WHERE number='10'")
+        self.assertEqual("2026-10-29", floor["start_date"])
+        self.bot.tick(datetime(2026, 10, 28, 18, 1, tzinfo=ZONE))
+        self.assertIsNone(self.store.current_duty(floor["id"]))
+        self.bot.tick(datetime(2026, 10, 29, 8, 0, tzinfo=ZONE))
+        self.assertEqual("1001", self.store.current_duty(floor["id"])["room"])
+
+    def test_join_buttons_create_request(self):
+        self.bot.handle_callback({"id": "join", "from": {"id": 3, "first_name": "Talaba 3"},
+                                  "data": f"joinrequest:{self.floor_id}:803",
+                                  "message": {"chat": {"id": 3, "type": "private"}, "message_id": 5}})
+        self.assertEqual("803", self.store.one("SELECT room FROM join_requests WHERE floor_id=? AND user_id=3", (self.floor_id,))["room"])
+
+    def test_admin_time_button(self):
+        self.bot.handle_callback({"id": "time", "from": {"id": 999, "first_name": "Admin"},
+                                  "data": f"settime:{self.floor_id}:07:00",
+                                  "message": {"chat": {"id": 999, "type": "private"}, "message_id": 4}})
+        self.assertEqual("07:00", self.store.one("SELECT remind_time FROM floors WHERE id=?", (self.floor_id,))["remind_time"])
+
+    def test_broadcast_button_asks_for_text_and_confirmation(self):
+        admin = {"id": 999, "first_name": "Admin"}
+        private_message = {"chat": {"id": 999, "type": "private"}, "message_id": 4}
+        self.bot.handle_callback({"id": "target", "from": admin, "data": "broadcasttarget:groups", "message": private_message})
+        self.assertEqual(("broadcast", "groups"), self.bot.pending_inputs[(999, 999)])
+        self.bot.handle_message({"chat": {"id": 999, "type": "private"}, "from": admin, "text": "Ertaga yig'ilish"})
+        self.assertEqual(("groups", "Ertaga yig'ilish"), self.bot.broadcast_drafts[999])
+        self.bot.handle_callback({"id": "confirm", "from": admin, "data": "broadcast:yes", "message": private_message})
+        self.assertTrue(any(m["chat_id"] == -800 and m["text"] == "Ertaga yig'ilish" for m in self.api.sent))
 
 
 if __name__ == "__main__":

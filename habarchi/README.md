@@ -1,0 +1,65 @@
+# Habarchi
+
+Kanalga yangi post chiqishi bilan **sizning akkauntingizdan** birinchi bo'lib comment yozadigan userbot (Telethon).
+
+## Qanday ishlaydi
+
+Kanalga post tushganda Telegram uni avtomatik ravishda kanalga ulangan comment guruhiga forward qiladi.
+Bot shu forward'ni ushlab, darhol unga reply yozadi va bu reply post ostida comment bo'lib ko'rinadi.
+Agar guruhdan forward kelmay qolsa, `FALLBACK_DELAY` soniyadan keyin bot kanal postiga to'g'ridan-to'g'ri comment yozadi.
+Bitta postga faqat bitta comment yoziladi, albom bo'lsa ham.
+
+## O'rnatish (server)
+
+```bash
+cd habarchi
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+nano .env        # API_ID, API_HASH, CHANNEL ni to'ldiring
+```
+
+`API_ID` va `API_HASH` ni https://my.telegram.org saytidan olasiz: **API development tools** bo'limida ilova yaratiladi.
+
+## Birinchi ishga tushirish (akkauntni ulash)
+
+```bash
+python bot.py
+```
+
+Bot telefon raqamingizni, Telegram'ga kelgan kodni va 2 bosqichli parolingizni (agar bo'lsa) so'raydi.
+Shundan keyin `habarchi.session` fayli paydo bo'ladi va keyingi ishga tushirishlarda qayta so'ramaydi.
+
+> ⚠️ `habarchi.session` sizning akkauntingizga to'liq kirish beradi. Uni hech kimga bermang.
+
+## screen ichida doimiy ishlatish
+
+```bash
+screen -S habarchi
+source venv/bin/activate
+python bot.py
+# Ctrl+A, keyin D — screen dan chiqish (bot ishlashda davom etadi)
+screen -r habarchi   # qaytib kirish
+```
+
+## Commentni belgilash
+
+Telegram'dagi **Saved Messages** (Избранное) ichida yoziladi:
+
+| Buyruq | Nima qiladi |
+|---|---|
+| `.set` (biror xabarga reply qilib) | O'sha xabar comment bo'ladi: matn, rasm, video, stiker, formatlash bilan |
+| `.set matn` | Comment shu matn bo'ladi |
+| `.on` / `.off` | Yoqish / o'chirish |
+| `.test` | Commentni Saved Messages'ga namuna qilib yuboradi |
+| `.status` | Hozirgi holat |
+
+Belgilangan xabarni Saved Messages'dan o'chirib yubormang, chunki bot uni o'sha yerdan oladi.
+
+## Tezlik bo'yicha maslahatlar
+
+- Serverni Telegram serverlariga yaqin joyda (Yevropa, masalan Amsterdam yoki Frankfurt) oling.
+- `cryptg` o'rnatilgan bo'lsa, shifrlash tezroq ishlaydi (u `requirements.txt` da bor).
+- Akkaunt kanalga ham, comment guruhiga ham a'zo bo'lishi kerak. Bot buni o'zi tekshiradi va kerak bo'lsa qo'shiladi.
+- Logda har bir comment necha soniyada yozilgani ko'rinadi.
