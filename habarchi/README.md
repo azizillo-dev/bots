@@ -29,8 +29,8 @@ python bot.py
 ```
 
 Bot telefon raqamingizni, Telegram'ga kelgan kodni va 2 bosqichli parolingizni (agar bo'lsa) so'raydi.
-Keyin kanal va guruhlaringiz raqamlangan ro'yxat bo'lib chiqadi: commentlar yoziladigan kanal raqamini kiritasiz
-(kanalning comment guruhini tanlasangiz ham bo'ladi). Tanlov `state.json` ga saqlanadi.
+Kanal hali tanlanmagan bo'lsa, bot Saved Messages ga commentlari yoqilgan kanal va guruhlaringiz ro'yxatini yuboradi.
+U yerda `.kanal N` deb tanlaysiz (kanalning comment guruhini tanlasangiz ham bo'ladi). Tanlov `state.json` ga saqlanadi.
 
 Shundan keyin `habarchi.session` fayli paydo bo'ladi va keyingi ishga tushirishlarda qayta so'ramaydi.
 
@@ -39,7 +39,7 @@ Shundan keyin `habarchi.session` fayli paydo bo'ladi va keyingi ishga tushirishl
 ## screen ichida doimiy ishlatish
 
 ```bash
-screen -S habarchi
+screen -U -S habarchi
 source venv/bin/activate
 python bot.py
 # Ctrl+A, keyin D — screen dan chiqish (bot ishlashda davom etadi)
@@ -52,8 +52,9 @@ Telegram'dagi **Saved Messages** (Избранное) ichida yoziladi:
 
 | Buyruq | Nima qiladi |
 |---|---|
-| `.kanal` | Kanal va guruhlaringiz ro'yxati |
-| `.kanal N` | Ro'yxatdagi N-raqamli kanalni tanlash (botni o'chirmasdan) |
+| `.kanal` | Commentlari yoqilgan kanal va guruhlaringiz ro'yxati |
+| `.kanal so'z` | Nomida shu so'z bor kanallarni qidirish |
+| `.kanal N` | Oxirgi ro'yxatdagi N-raqamlisini tanlash (botni o'chirmasdan) |
 | `.set` (biror xabarga reply qilib) | O'sha xabar comment bo'ladi: matn, rasm, video, stiker, formatlash bilan |
 | `.set matn` | Comment shu matn bo'ladi |
 | `.on` / `.off` | Yoqish / o'chirish |

@@ -18,8 +18,9 @@ LOG = logging.getLogger("habarchi")
 
 HELP = (
     "Buyruqlar (Saved Messages ichida yoziladi):\n"
-    ".kanal — kanal va guruhlaringiz ro'yxati\n"
-    ".kanal N — ro'yxatdagi N-raqamli kanalni tanlash\n"
+    ".kanal — commentlari yoqilgan kanal va guruhlaringiz ro'yxati\n"
+    ".kanal so'z — nomida shu so'z borlarini qidirish\n"
+    ".kanal N — oxirgi ro'yxatdagi N-raqamlisini tanlash\n"
     ".set — biror xabarga reply qilib yozing: o'sha xabar comment bo'ladi (rasm/video ham)\n"
     ".set matn — comment shu matn bo'ladi\n"
     ".on / .off — yoqish / o'chirish\n"
@@ -69,10 +70,12 @@ class Habarchi:
 
     # ---------- kanal tanlash ----------
 
-    async def list_chats(self) -> list[types.Channel]:
-        """Akkaunt a'zo bo'lgan kanallar va guruhlar (supergroup)."""
+    async def list_chats(self, query: str = "") -> list[types.Channel]:
+        """Akkaunt a'zo bo'lgan, commentlari yoqilgan kanal va guruhlar (ixtiyoriy nom bo'yicha qidiruv)."""
+        query = query.casefold()
         return [d.entity async for d in self.client.iter_dialogs()
-                if isinstance(d.entity, types.Channel) and not d.entity.left]
+                if isinstance(d.entity, types.Channel) and not d.entity.left and d.entity.has_link
+                and query in d.entity.title.casefold()]
 
     @staticmethod
     def chats_text(chats: list[types.Channel]) -> str:
@@ -111,27 +114,31 @@ class Habarchi:
             chat = next((c for c in await self.list_chats() if c.id == self.state.channel_id), None)
             if chat is None or await self.select(chat):
                 LOG.warning("Oldin tanlangan kanal topilmadi — qaytadan tanlang")
-        if self.channel is None and sys.stdin.isatty():
-            await self.pick_in_console()
         if self.channel is None:
-            LOG.warning("Kanal tanlanmagan. Saved Messages ga .kanal deb yozing")
+            LOG.warning("Kanal tanlanmagan. Telegram'da Saved Messages ga .kanal deb yozing")
+            self.choices = await self.list_chats()
+            await self.send_long("me", "🤖 Habarchi ishga tushdi, lekin kanal tanlanmagan.\n\n"
+                                 + self.choices_text() + "\n\n" + HELP)
 
         await self.load_comment()
         LOG.info("Comment: %s | holat: %s", self.describe(), "ON" if self.state.enabled else "OFF")
 
-    async def pick_in_console(self) -> None:
-        chats = await self.list_chats()
-        if not chats:
-            return
-        print("\nKanal va guruhlaringiz (📢 kanal, 👥 guruh):\n" + self.chats_text(chats))
-        while self.channel is None:
-            answer = input("\nQaysi kanalga comment yozilsin? Raqamini kiriting: ").strip()
-            if answer.isdigit() and 1 <= int(answer) <= len(chats):
-                error = await self.select(chats[int(answer) - 1])
-                if error:
-                    print("❌ " + error)
-            else:
-                print("1 dan", len(chats), "gacha raqam kiriting")
+    def choices_text(self) -> str:
+        if not self.choices:
+            return "Commentlari yoqilgan kanal yoki guruh topilmadi."
+        return ("📢 kanal, 👥 guruh:\n" + self.chats_text(self.choices)
+                + "\n\nTanlash uchun: .kanal N  (masalan .kanal 1)")
+
+    async def send_long(self, chat, text: str, reply_to: int | None = None) -> None:
+        """Telegram 4096 belgidan uzun xabarni qabul qilmaydi — qatorlar bo'yicha bo'lib yuboradi."""
+        chunk = ""
+        for line in text.split("\n"):
+            if len(chunk) + len(line) + 1 > 4000:
+                await self.client.send_message(chat, chunk, reply_to=reply_to)
+                chunk = ""
+            chunk += line + "\n"
+        if chunk.strip():
+            await self.client.send_message(chat, chunk, reply_to=reply_to)
 
     # ---------- comment manbai ----------
 
@@ -222,10 +229,11 @@ class Habarchi:
                 error = await self.select(self.choices[int(arg) - 1])
                 await event.reply("❌ " + error if error else
                                   f"✅ Kanal: {self.channel.title}\nGuruh: {self.group.title}")
+            elif arg.isdigit():
+                await event.reply("Avval .kanal yoki .kanal so'z bilan ro'yxat oling, keyin raqamni yozing.")
             else:
-                self.choices = await self.list_chats()
-                await event.reply("📢 kanal, 👥 guruh:\n" + self.chats_text(self.choices)
-                                  + "\n\nTanlash uchun: .kanal N")
+                self.choices = await self.list_chats(arg)
+                await self.send_long("me", self.choices_text(), reply_to=event.id)
         elif cmd == ".set":
             reply = await event.get_reply_message()
             if reply is not None:
