@@ -46,7 +46,18 @@ python bot.py
 screen -r habarchi   # qaytib kirish
 ```
 
-## Commentni belgilash
+## Boshqaruv boti (tavsiya etiladi)
+
+`.env` ga `BOT_TOKEN` (@BotFather dan) yozilgan bo'lsa, o'sha botga `/start` bosing:
+
+- **📢 Kanal tanlash** — commentlari yoqilgan kanal va guruhlaringiz tugmalar bilan (sahifalab, qidiruv bilan)
+- **✍️ Comment belgilash** — bosing va botga xabar yuboring (matn, rasm, video, stiker, forward): o'sha xabar comment bo'ladi
+- **⏸ O'chirish / ▶️ Yoqish**, **🧪 Test**
+
+Comment baribir **sizning akkauntingizdan** yoziladi, bot faqat boshqaruv paneli. Botni faqat siz boshqara olasiz.
+Comment qilib yuborgan xabaringizni bot chatidan o'chirmang.
+
+## Saved Messages buyruqlari (muqobil)
 
 Telegram'dagi **Saved Messages** (Избранное) ichida yoziladi:
 

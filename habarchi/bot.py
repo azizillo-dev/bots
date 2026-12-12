@@ -1,4 +1,8 @@
-"""Habarchi: kanalga post chiqishi bilan birinchi bo'lib comment yozadigan userbot (Telethon)."""
+"""Habarchi: kanalga post chiqishi bilan birinchi bo'lib comment yozadigan userbot (Telethon).
+
+Commentlar sizning akkauntingizdan yoziladi (userbot). Boshqaruv esa oddiy bot orqali:
+/start bosasiz va tugmalar bilan kanal tanlaysiz, commentni belgilaysiz, yoqib-o'chirasiz.
+"""
 
 from __future__ import annotations
 
@@ -10,14 +14,15 @@ import sys
 import time
 from pathlib import Path
 
-from telethon import TelegramClient, errors, events, functions, types
+from telethon import Button, TelegramClient, errors, events, functions, types
 
 BASE = Path(__file__).resolve().parent
 STATE_FILE = BASE / "state.json"
 LOG = logging.getLogger("habarchi")
+PAGE = 8  # kanal ro'yxatida bir sahifadagi tugmalar soni
 
 HELP = (
-    "Buyruqlar (Saved Messages ichida yoziladi):\n"
+    "Buyruqlar (Saved Messages ichida yoziladi, bot menyusiga muqobil):\n"
     ".kanal — commentlari yoqilgan kanal va guruhlaringiz ro'yxati\n"
     ".kanal so'z — nomida shu so'z borlarini qidirish\n"
     ".kanal N — oxirgi ro'yxatdagi N-raqamlisini tanlash\n"
@@ -48,24 +53,28 @@ class State:
         self.enabled: bool = data.get("enabled", True)
         self.text: str | None = data.get("text")
         self.saved_msg_id: int | None = data.get("saved_msg_id")
+        self.saved_peer: int | None = data.get("saved_peer")  # None = Saved Messages, aks holda bot chati
         self.channel_id: int | None = data.get("channel_id")
 
     def save(self) -> None:
         data = {"enabled": self.enabled, "text": self.text, "saved_msg_id": self.saved_msg_id,
-                "channel_id": self.channel_id}
+                "saved_peer": self.saved_peer, "channel_id": self.channel_id}
         self.path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 class Habarchi:
     def __init__(self, client: TelegramClient, state: State, fallback_delay: float):
-        self.client = client
+        self.client = client  # sizning akkauntingiz
+        self.bot: TelegramClient | None = None  # boshqaruv boti (ixtiyoriy)
+        self.bot_id = 0
         self.state = state
         self.fallback_delay = fallback_delay
         self.me_id = 0
         self.channel: types.Channel | None = None
         self.group: types.Channel | None = None
-        self.comment_msg: types.Message | None = None  # Saved Messages dagi belgilangan xabar
-        self.choices: list[types.Channel] = []  # oxirgi .kanal ro'yxati
+        self.comment_msg: types.Message | None = None  # belgilangan comment xabari
+        self.choices: list[types.Channel] = []  # oxirgi ko'rsatilgan kanal ro'yxati
+        self.awaiting: str | None = None  # bot menyusida kutilayotgan narsa: "comment" yoki "search"
         self.done: set[object] = set()  # comment yozilgan postlar (post id yoki ("album", grouped_id))
 
     # ---------- kanal tanlash ----------
@@ -114,14 +123,9 @@ class Habarchi:
             chat = next((c for c in await self.list_chats() if c.id == self.state.channel_id), None)
             if chat is None or await self.select(chat):
                 LOG.warning("Oldin tanlangan kanal topilmadi — qaytadan tanlang")
-        if self.channel is None:
-            LOG.warning("Kanal tanlanmagan. Telegram'da Saved Messages ga .kanal deb yozing")
-            self.choices = await self.list_chats()
-            await self.send_long("me", "🤖 Habarchi ishga tushdi, lekin kanal tanlanmagan.\n\n"
-                                 + self.choices_text() + "\n\n" + HELP)
-
         await self.load_comment()
-        LOG.info("Comment: %s | holat: %s", self.describe(), "ON" if self.state.enabled else "OFF")
+        LOG.info("Kanal: %s | comment: %s | holat: %s", self.channel.title if self.channel else "TANLANMAGAN",
+                 self.describe(), "ON" if self.state.enabled else "OFF")
 
     def choices_text(self) -> str:
         if not self.choices:
@@ -145,20 +149,32 @@ class Habarchi:
     async def load_comment(self) -> None:
         self.comment_msg = None
         if self.state.saved_msg_id:
-            self.comment_msg = await self.client.get_messages("me", ids=self.state.saved_msg_id)
+            peer = types.PeerUser(self.state.saved_peer) if self.state.saved_peer else "me"
+            try:
+                self.comment_msg = await self.client.get_messages(peer, ids=self.state.saved_msg_id)
+            except (ValueError, errors.RPCError) as exc:
+                LOG.warning("Belgilangan xabarni o'qib bo'lmadi: %s", exc)
             if self.comment_msg is None:
-                LOG.warning("Belgilangan xabar Saved Messages dan o'chib ketgan")
+                LOG.warning("Belgilangan comment xabari topilmadi (o'chirilgan bo'lishi mumkin)")
 
     def describe(self) -> str:
         if self.comment_msg is not None:
             kind = "media + matn" if self.comment_msg.media else "matn"
-            return f"Saved Messages #{self.comment_msg.id} ({kind}): {self.comment_msg.raw_text[:50]!r}"
+            return f"({kind}) {self.comment_msg.raw_text[:60]!r}"
         if self.state.text:
-            return repr(self.state.text[:50])
-        return "YO'Q — .set bilan belgilang"
+            return repr(self.state.text[:60])
+        return "belgilanmagan"
 
     def payload(self) -> types.Message | str | None:
         return self.comment_msg if self.comment_msg is not None else self.state.text
+
+    async def set_comment(self, msg: types.Message | None, text: str | None, peer: int | None) -> None:
+        self.state.saved_msg_id = msg.id if msg else None
+        self.state.saved_peer = peer if msg else None
+        self.state.text = None if msg else text
+        self.state.save()
+        await self.load_comment()
+        LOG.info("Yangi comment: %s", self.describe())
 
     # ---------- asosiy ish ----------
 
@@ -166,8 +182,13 @@ class Habarchi:
         msg = event.message
         cid = getattr(msg.peer_id, "channel_id", None)
         if cid is None:
-            if msg.out and event.chat_id == self.me_id and msg.raw_text.startswith("."):
+            if not msg.out:
+                return
+            if event.chat_id == self.me_id and msg.raw_text.startswith("."):
                 await self.on_command(event)
+            elif self.bot_id and event.chat_id == self.bot_id and self.awaiting == "comment" \
+                    and not msg.raw_text.startswith("/"):
+                await self.on_comment_sent_to_bot(msg)
         elif self.group is not None and cid == self.group.id:
             if not msg.out:
                 await self.on_group_message(event)
@@ -219,6 +240,110 @@ class Habarchi:
         except errors.RPCError as exc:
             LOG.error("Comment yozilmadi (post #%s): %s", post_id, exc)
 
+    # ---------- boshqaruv boti (/start, tugmalar) ----------
+
+    def menu(self) -> tuple[str, list]:
+        text = ("🤖 Habarchi\n\n"
+                f"📢 Kanal: {self.channel.title if self.channel else 'tanlanmagan'}\n"
+                f"✍️ Comment: {self.describe()}\n"
+                f"⚙️ Holat: {'✅ yoqilgan' if self.state.enabled else '⏸ o‘chirilgan'}")
+        buttons = [
+            [Button.inline("📢 Kanal tanlash", b"chs:0"), Button.inline("✍️ Comment belgilash", b"setc")],
+            [Button.inline("⏸ O'chirish" if self.state.enabled else "▶️ Yoqish", b"tog"),
+             Button.inline("🧪 Test", b"test")],
+        ]
+        return text, buttons
+
+    def chats_page(self, page: int) -> tuple[str, list]:
+        if not self.choices:
+            return ("Commentlari yoqilgan kanal yoki guruh topilmadi.",
+                    [[Button.inline("🔎 Qidirish", b"srch"), Button.inline("⬅️ Menyu", b"menu")]])
+        pages = (len(self.choices) - 1) // PAGE + 1
+        page = max(0, min(page, pages - 1))
+        rows = [[Button.inline(f"{'📢' if c.broadcast else '👥'} {c.title[:45]}", f"ch:{i}".encode())]
+                for i, c in enumerate(self.choices[page * PAGE:(page + 1) * PAGE], page * PAGE)]
+        nav = []
+        if page > 0:
+            nav.append(Button.inline("◀️", f"pg:{page - 1}".encode()))
+        nav.append(Button.inline(f"{page + 1}/{pages}", b"noop"))
+        if page < pages - 1:
+            nav.append(Button.inline("▶️", f"pg:{page + 1}".encode()))
+        rows += [nav, [Button.inline("🔎 Qidirish", b"srch"), Button.inline("⬅️ Menyu", b"menu")]]
+        return f"Comment yoziladigan kanalni tanlang ({len(self.choices)} ta):", rows
+
+    async def on_bot_message(self, event: events.NewMessage.Event) -> None:
+        if event.sender_id != self.me_id:
+            await event.reply("Bu shaxsiy bot.")
+            return
+        text = event.raw_text.strip()
+        if text.startswith("/"):
+            self.awaiting = None
+            menu_text, buttons = self.menu()
+            await event.respond(menu_text, buttons=buttons)
+        elif self.awaiting == "search":
+            self.awaiting = None
+            self.choices = await self.list_chats(text)
+            label, buttons = self.chats_page(0)
+            await event.respond(f"🔎 «{text}» bo'yicha. " + label, buttons=buttons)
+        # awaiting == "comment" bo'lsa xabarni userbot tomoni (on_comment_sent_to_bot) ushlaydi
+
+    async def on_comment_sent_to_bot(self, msg: types.Message) -> None:
+        self.awaiting = None
+        await self.set_comment(msg, None, self.bot_id)
+        text, buttons = self.menu()
+        await self.bot.send_message(self.me_id, "✅ Comment saqlandi. Shu xabarni o'chirmang.\n\n" + text,
+                                    buttons=buttons)
+
+    async def on_bot_callback(self, event: events.CallbackQuery.Event) -> None:
+        if event.sender_id != self.me_id:
+            await event.answer("Bu shaxsiy bot.", alert=True)
+            return
+        data = event.data.decode()
+        if data == "menu":
+            self.awaiting = None
+            text, buttons = self.menu()
+            await event.edit(text, buttons=buttons)
+        elif data.startswith(("chs:", "pg:")):
+            if data.startswith("chs:"):
+                await event.answer("Yuklanmoqda...")
+                self.choices = await self.list_chats()
+            text, buttons = self.chats_page(int(data.split(":")[1]))
+            await event.edit(text, buttons=buttons)
+        elif data.startswith("ch:"):
+            idx = int(data[3:])
+            if idx >= len(self.choices):
+                await event.answer("Ro'yxat eskirgan, qaytadan oching.", alert=True)
+                return
+            error = await self.select(self.choices[idx])
+            if error:
+                await event.answer(error, alert=True)
+                return
+            await event.answer(f"✅ Tanlandi: {self.channel.title}")
+            text, buttons = self.menu()
+            await event.edit(text, buttons=buttons)
+        elif data == "srch":
+            self.awaiting = "search"
+            await event.edit("🔎 Kanal yoki guruh nomidan bir so'z yozing:",
+                             buttons=[[Button.inline("⬅️ Bekor qilish", b"menu")]])
+        elif data == "setc":
+            self.awaiting = "comment"
+            await event.edit("✍️ Comment bo'ladigan xabarni shu yerga yuboring.\n"
+                             "Matn, rasm, video, stiker yoki forward bo'lishi mumkin.",
+                             buttons=[[Button.inline("⬅️ Bekor qilish", b"menu")]])
+        elif data == "tog":
+            self.state.enabled = not self.state.enabled
+            self.state.save()
+            text, buttons = self.menu()
+            await event.edit(text, buttons=buttons)
+        elif data == "test":
+            if not self.payload():
+                await event.answer("Avval commentni belgilang.", alert=True)
+                return
+            await self.client.send_message("me", self.payload())
+            await event.answer("Namuna Saved Messages ga yuborildi.", alert=True)
+        else:
+            await event.answer()
+
     # ---------- Saved Messages buyruqlari ----------
 
     async def on_command(self, event: events.NewMessage.Event) -> None:
@@ -236,15 +361,10 @@ class Habarchi:
                 await self.send_long("me", self.choices_text(), reply_to=event.id)
         elif cmd == ".set":
             reply = await event.get_reply_message()
-            if reply is not None:
-                self.state.saved_msg_id, self.state.text = reply.id, None
-            elif arg:
-                self.state.saved_msg_id, self.state.text = None, arg
-            else:
+            if reply is None and not arg:
                 await event.reply(HELP)
                 return
-            self.state.save()
-            await self.load_comment()
+            await self.set_comment(reply, arg, None)
             await event.reply(f"✅ Comment saqlandi: {self.describe()}")
         elif cmd in (".on", ".off"):
             self.state.enabled = cmd == ".on"
@@ -274,18 +394,41 @@ async def main() -> None:
     if state.text is None and state.saved_msg_id is None and os.environ.get("COMMENT_TEXT"):
         state.text = os.environ["COMMENT_TEXT"]
 
-    client = TelegramClient(str(BASE / os.environ.get("SESSION", "habarchi")), api_id, api_hash)
+    session = os.environ.get("SESSION", "habarchi")
+    client = TelegramClient(str(BASE / session), api_id, api_hash)
     await client.start()  # birinchi marta: telefon raqam, kod va (bo'lsa) 2FA parol so'raydi
     me = await client.get_me()
     LOG.info("Akkaunt: %s (@%s)", me.first_name, me.username)
 
     bot = Habarchi(client, state, float(os.environ.get("FALLBACK_DELAY", "1.5")))
     bot.me_id = me.id
-    await bot.setup(os.environ.get("CHANNEL", "").strip())
 
+    token = os.environ.get("BOT_TOKEN", "").strip()
+    if token:
+        bot.bot = TelegramClient(str(BASE / f"{session}_bot"), api_id, api_hash)
+        await bot.bot.start(bot_token=token)
+        bot_me = await bot.bot.get_me()
+        bot.bot_id = bot_me.id
+        await client.get_input_entity(bot_me.username)  # bot chati userbot keshida bo'lsin
+        bot.bot.add_event_handler(bot.on_bot_message, events.NewMessage(incoming=True, func=lambda e: e.is_private))
+        bot.bot.add_event_handler(bot.on_bot_callback, events.CallbackQuery())
+        LOG.info("Boshqaruv boti: @%s — /start bosing", bot_me.username)
+
+    await bot.setup(os.environ.get("CHANNEL", "").strip())
     client.add_event_handler(bot.on_message, events.NewMessage())
+
+    if bot.bot is not None:
+        try:
+            text, buttons = bot.menu()
+            await bot.bot.send_message(me.id, "Bot ishga tushdi.\n\n" + text, buttons=buttons)
+        except (ValueError, errors.RPCError):
+            LOG.info("Botga hali /start bosilmagan — menyu yuborilmadi")
+
     LOG.info("Ishga tushdi. Yangi postlar kutilmoqda...")
-    await client.run_until_disconnected()
+    waits = [client.run_until_disconnected()]
+    if bot.bot is not None:
+        waits.append(bot.bot.run_until_disconnected())
+    await asyncio.gather(*waits)
 
 
 if __name__ == "__main__":
