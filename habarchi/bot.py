@@ -63,12 +63,12 @@ class State:
 
 
 class Habarchi:
-    def __init__(self, client: TelegramClient, state: State, fallback_delay: float):
+    def __init__(self, client: TelegramClient, state: State, retry_window: float = 5.0):
         self.client = client  # sizning akkauntingiz
         self.bot: TelegramClient | None = None  # boshqaruv boti (ixtiyoriy)
         self.bot_id = 0
         self.state = state
-        self.fallback_delay = fallback_delay
+        self.retry_window = retry_window  # guruhdagi forward paydo bo'lishini necha soniya kutish
         self.me_id = 0
         self.channel: types.Channel | None = None
         self.group: types.Channel | None = None
@@ -207,7 +207,7 @@ class Habarchi:
         return True
 
     async def on_group_message(self, event: events.NewMessage.Event) -> None:
-        """Asosiy (eng tez) yo'l: kanal posti guruhga avtomatik forward bo'lganda unga reply."""
+        """Guruhga avtomatik forward signali kelsa (katta guruhlarda Telegram ko'pincha yubormaydi)."""
         msg = event.message
         fwd = msg.fwd_from
         if not (fwd and isinstance(fwd.saved_from_peer, types.PeerChannel)
@@ -217,28 +217,50 @@ class Habarchi:
             return
         if not self.claim(fwd.saved_from_msg_id, msg.grouped_id):
             return
-        await self.send(self.group, reply_to=msg.id, posted_at=fwd.date.timestamp(), post_id=fwd.saved_from_msg_id)
+        await self.send(self.group, msg.id, fwd.saved_from_msg_id, fwd.date.timestamp(), "guruh", time.time())
 
     async def on_channel_post(self, event: events.NewMessage.Event) -> None:
-        """Zaxira yo'l: guruhdan forward kelmay qolsa, biroz kutib comment_to orqali yozadi."""
+        """Asosiy yo'l: kanal posti kelishi bilan guruhdagi forward'ni so'rab olib, darhol unga javob yozadi."""
+        got = time.time()
         msg = event.message
         if not self.state.enabled or not self.payload():
             return
-        channel = self.channel
-        await asyncio.sleep(self.fallback_delay)
-        if channel is not self.channel or not self.claim(msg.id, msg.grouped_id):
-            return
-        LOG.info("Guruhdan forward kelmadi, zaxira yo'l bilan yozilmoqda (post #%s)", msg.id)
-        await self.send(self.channel, comment_to=msg.id, posted_at=msg.date.timestamp(), post_id=msg.id)
+        key = ("album", msg.grouped_id) if msg.grouped_id else msg.id
+        channel, group = self.channel, self.group
+        deadline = got + self.retry_window
+        last_error: Exception | None = None
+        while time.time() < deadline:
+            if key in self.done or channel is not self.channel:
+                return  # boshqa yo'l allaqachon yozdi yoki kanal almashtirildi
+            try:
+                r = await self.client(functions.messages.GetDiscussionMessageRequest(peer=channel, msg_id=msg.id))
+                roots = [m for m in r.messages if getattr(m.peer_id, "channel_id", None) == group.id]
+                if roots:
+                    root = min(roots, key=lambda m: m.id).id
+                    if self.claim(msg.id, msg.grouped_id):
+                        await self.send(group, root, msg.id, msg.date.timestamp(), "kanal", got)
+                    return
+            except errors.FloodWaitError as exc:
+                LOG.error("Telegram cheklovi: %s soniya kutish kerak", exc.seconds)
+                return
+            except errors.RPCError as exc:  # forward hali tayyor emas — qayta urinamiz
+                last_error = exc
+            await asyncio.sleep(0.05)
+        LOG.error("Post #%s: guruhdagi forward %.0f s ichida topilmadi (%s)", msg.id, self.retry_window, last_error)
 
-    async def send(self, chat, *, posted_at: float, post_id: int, **kwargs) -> None:
+    async def send(self, group, reply_to: int, post_id: int, posted_at: float, path: str, got: float) -> None:
+        start = time.time()
         try:
-            await self.client.send_message(chat, self.payload(), **kwargs)
-            LOG.info("Post #%s ga comment yozildi (~%.1f s)", post_id, time.time() - posted_at)
+            await self.client.send_message(group, self.payload(), reply_to=reply_to)
         except errors.FloodWaitError as exc:
             LOG.error("Telegram cheklovi: %s soniya kutish kerak", exc.seconds)
+            return
         except errors.RPCError as exc:
             LOG.error("Comment yozilmadi (post #%s): %s", post_id, exc)
+            return
+        done = time.time()
+        LOG.info("Post #%s ga comment yozildi [%s]: signal +%.2f s, qidiruv %d ms, yuborish %d ms, jami ~%.2f s",
+                 post_id, path, got - posted_at, (start - got) * 1000, (done - start) * 1000, done - posted_at)
 
     # ---------- boshqaruv boti (/start, tugmalar) ----------
 
@@ -385,6 +407,7 @@ async def main() -> None:
     load_env()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     logging.getLogger("telethon").setLevel(logging.WARNING)
+    logging.getLogger("telethon.client.users").setLevel(logging.INFO)  # flood wait uxlashlari ko'rinsin
     try:
         api_id, api_hash = int(os.environ["API_ID"]), os.environ["API_HASH"]
     except (KeyError, ValueError):
@@ -400,7 +423,7 @@ async def main() -> None:
     me = await client.get_me()
     LOG.info("Akkaunt: %s (@%s)", me.first_name, me.username)
 
-    bot = Habarchi(client, state, float(os.environ.get("FALLBACK_DELAY", "1.5")))
+    bot = Habarchi(client, state, float(os.environ.get("RETRY_WINDOW", "5")))
     bot.me_id = me.id
 
     token = os.environ.get("BOT_TOKEN", "").strip()

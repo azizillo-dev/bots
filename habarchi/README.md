@@ -5,8 +5,9 @@ Kanalga yangi post chiqishi bilan **sizning akkauntingizdan** birinchi bo'lib co
 ## Qanday ishlaydi
 
 Kanalga post tushganda Telegram uni avtomatik ravishda kanalga ulangan comment guruhiga forward qiladi.
-Bot shu forward'ni ushlab, darhol unga reply yozadi va bu reply post ostida comment bo'lib ko'rinadi.
-Agar guruhdan forward kelmay qolsa, `FALLBACK_DELAY` soniyadan keyin bot kanal postiga to'g'ridan-to'g'ri comment yozadi.
+Bot kanal posti signalini olishi bilan guruhdagi o'sha forward'ni so'rab oladi (~80 ms) va darhol unga reply yozadi,
+bu reply post ostida comment bo'lib ko'rinadi. Katta guruhlarda Telegram guruh xabarlari signalini yubormaydi,
+shuning uchun asosiy yo'l kanal signali orqali; guruh signali kelsa u ham ishlatiladi.
 Bitta postga faqat bitta comment yoziladi, albom bo'lsa ham.
 
 ## O'rnatish (server)
